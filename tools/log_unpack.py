@@ -170,8 +170,10 @@ def unpack_one(path, args):
         if args.bus is not None and bus != args.bus: continue
         if args.id is not None and id_ != args.id: continue
 
+        # Signed 32-bit difference: frames received just before an anchor
+        # (start of file, minute anchors) have a negative offset.
         delta = (ts - anchor_ts) & 0xFFFFFFFF
-        if delta > 0x80000000: delta = ((ts + 0x100000000) - anchor_ts) & 0xFFFFFFFF
+        if delta >= 0x80000000: delta -= 0x100000000
         wall = anchor_epoch + delta // 1_000_000
         ms = (delta % 1_000_000) // 1000
         try:

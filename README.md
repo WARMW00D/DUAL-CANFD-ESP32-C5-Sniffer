@@ -20,7 +20,8 @@ The device is a **passive sniffer-logger**: both CAN controllers run in listen-o
 - Wi-Fi access point: 5 GHz, channel 36, with fallback to 2.4 GHz, channel 6 if AP startup fails.
 - Russian / English web interface; language and bus settings are saved in NVS.
 - Downloads of individual logs or a whole date folder as TAR.
-- Received / dropped frame counters and an error log.
+- Received / dropped frame counters, bus error counters and an error log.
+- The log file is synced to the card every 2 seconds; after a card write failure the firmware remounts the SD card and continues.
 - BOOT button mode for safe SD-card removal.
 
 **CAN FD:** mode and bitrates are configured independently for CAN0 and CAN1 in the portal and saved in NVS. Each channel offers **Classic CAN** or **CAN FD**; nominal rates are **100, 125, 250, 500, 800 or 1000 kbit/s**. FD data rates include the same values plus **2, 4, 5 or 8 Mbit/s**, and must be at least the nominal rate. Defaults remain Classic CAN at 500 kbit/s. FD mode also receives Classic frames; FD frames with BRS use the selected data rate, while frames without BRS use the nominal rate throughout. Logs and the unpacker preserve FD/BRS flags and payloads up to 64 bytes. Transceivers and wiring must support the selected rate; 8 Mbit/s is a selectable setting, not a verified rate on your hardware.
@@ -110,7 +111,7 @@ The image below shows the WeAct Studio CANFD V1 module modification for use with
 
 1. Install Arduino IDE and an Arduino-ESP32 core with **ESP32-C5**, the new TWAI node API (`esp_twai.h`, `esp_twai_onchip.h`) and the Wi-Fi band API used by the sketch.
 2. Place `dual_can_fd_sniffer.ino` and `src/` together in a sketch folder named **`dual_can_fd_sniffer`**. The GitHub repository name differs from the required Arduino sketch-folder name.
-3. Ensure all four heatshrink files are together in `src/heatshrink/`: `heatshrink_common.h`, `heatshrink_config.h`, `heatshrink_encoder.h`, and `heatshrink_encoder.c`. If `heatshrink_common.h` is in a directory named `heatshrink ` with a trailing space, move it into `src/heatshrink/` before building.
+3. Ensure all four heatshrink files are together in `src/heatshrink/`: `heatshrink_common.h`, `heatshrink_config.h`, `heatshrink_encoder.h`, and `heatshrink_encoder.c`.
 4. Select the ESP32-C5 board profile matching your Mini board and its actual flash size. Enable USB CDC on boot if needed for Serial over native USB.
 5. Review GPIO definitions and `AP_SSID` / `AP_PASS`, then compile and upload over USB. Serial speed: **115200 baud**.
 

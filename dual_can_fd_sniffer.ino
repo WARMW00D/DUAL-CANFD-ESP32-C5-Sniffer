@@ -19,7 +19,6 @@
 #include <sys/time.h>
 #include <Preferences.h>
 #include <stdarg.h>
-#include <vector>
 
 extern "C" {
   #include "src/heatshrink/heatshrink_encoder.h"
@@ -44,7 +43,13 @@ extern "C" {
 #define LOG_FILE_MAX    (10UL * 1024UL * 1024UL)
 #define LOG_IDLE_CLOSE_MS  10000UL
 #define LOG_ANCHOR_MS      60000UL
-#define LOG_FLUSH_MS       500UL
+#define LOG_FLUSH_MS       500UL    // данные из wbuf -> кодировщик
+#define LOG_SYNC_MS        2000UL   // fsync файла на карту (размер в каталоге)
+#define SD_RETRY_MS        5000UL   // повтор монтирования SD после сбоя
+#define STA_POLL_MS        200UL    // опрос числа клиентов точки доступа
+#define RING_BYTES         32768u   // байтовое кольцо на шину, степень двойки
+#define RING_MASK          (RING_BYTES - 1)
+#define FW_VERSION         "0.3.0"
 #define BOOT_HOLD_MS       100
 
 #define AP_SSID       "C5-SNIFFER"
@@ -68,38 +73,42 @@ static BusConfig busCfg[2];
 static Preferences prefs;
 static bool uiEn = false;
 
-struct Rec {
-  uint32_t ts_us;
-  uint32_t id;
-  uint8_t  bus_fl;
-  uint8_t  len;
-  uint8_t  data[64];
-  uint8_t  pad[2];
-};
+// Запись в кольце = запись в логе: [ts_us:4][bus_fl][id:4][len][data:len]
+#define REC_HDR 10
+#define REC_MAX (REC_HDR + 64)
 
 struct BusCtx {
   twai_node_handle_t node;
   uint8_t       busIndex;
-  Rec  ring[512];
-  volatile uint32_t head;
+  volatile uint32_t head;       // байтовые смещения в ring
   volatile uint32_t tail;
-  volatile uint32_t dropCount;
-  volatile uint32_t rxCount;
+  volatile uint32_t dropCount;  // не поместились в кольцо во время записи
+  volatile uint32_t rxCount;    // все принятые кадры
+  volatile uint32_t errCount;   // ошибки шины (on_error)
+  uint8_t  ring[RING_BYTES];
 };
 static BusCtx busCtx[2];
 
-static uint8_t wbuf[16384];
+alignas(4) static uint8_t wbuf[16384];   // буфер лога; на паузе — буфер портала и теста SD
 static size_t  wlen = 0;
 static File    logFile;
 static bool    sdReady = false;
-static bool    paused = false;
+// Запись ведёт отдельная задача; loop() ставит её на паузу битами pauseMask.
+enum { PAUSE_PORTAL = 1, PAUSE_SLEEP = 2, PAUSE_SAFE = 4 };
+static volatile uint8_t pauseMask = 0;
+static volatile bool    pauseAck = false;
+static volatile bool    captureOn = false;   // обработчик приёма кладёт кадры в кольцо
+static volatile bool    logOpen = false;
+static uint32_t sdFailCount = 0;
+static uint32_t lastSdRetryMs = 0;
+static uint32_t lastSyncMs = 0;
 static bool    apActive = false;
 static bool    hadClient = false;
 static uint32_t apStartMs = 0;
 static uint32_t lastFlushMs = 0;
 static uint32_t lastAnchorMs = 0;
 static uint32_t lastCanActivityMs = 0;
-static String  curLogPath;
+static char    curLogPath[48] = "";
 static uint32_t fileFrames = 0;
 static uint32_t fileBytes = 0;
 static uint32_t totalFrames = 0;
@@ -107,7 +116,6 @@ static bool    safeMode = false;
 static bool    bootArmed = false;
 static uint32_t bootDownMs = 0;
 static SemaphoreHandle_t errMutex = nullptr;
-static uint32_t activityMark[2] = {0, 0};   // для ожидания новой активности
 
 // SD benchmark runs in small steps from loop(), keeping HTTP responsive.
 struct SdTestState {
@@ -122,7 +130,8 @@ struct SdTestState {
   uint32_t maxSimWriteUs = 0, maxFlushUs = 0, failures = 0;
 };
 static SdTestState sdTest;
-static uint32_t sdTestBuf[1024];
+static uint32_t* const sdTestBuf = (uint32_t*)wbuf;   // запись на время теста стоит на паузе
+#define SD_TEST_BLOCK 4096
 static const uint32_t SD_TEST_BYTES = 4UL * 1024UL * 1024UL;
 
 // ---------- Язык ----------
@@ -159,7 +168,7 @@ void errLog(const char* fmt, ...) {
   struct tm tm; gmtime_r(&t, &tm);
   char ts[24];
   snprintf(ts, sizeof(ts), "%04d-%02d-%02d %02d:%02d:%02d", tm.tm_year+1900, tm.tm_mon+1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
-  String line = String(ts) + " [fw 0.2.5, " + String(millis()) + " ms] " + msg + "\r\n";
+  String line = String(ts) + " [fw " FW_VERSION ", " + String(millis()) + " ms] " + msg + "\r\n";
   Serial.print("[ERR] " + line);
   if (!errMutex) errMutex = xSemaphoreCreateMutex();
   if (xSemaphoreTake(errMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
@@ -227,15 +236,12 @@ static bool saveConfig(const BusConfig* config) {
   return ok;
 }
 
-// ---------- timegm ----------
-static time_t timegm_utc(struct tm* tm) {
-  char* savedPtr = getenv("TZ");
-  String saved = savedPtr ? String(savedPtr) : String();
-  setenv("TZ", "UTC0", 1); tzset();
-  time_t t = mktime(tm);
-  if (saved.length()) setenv("TZ", saved.c_str(), 1); else unsetenv("TZ");
-  tzset();
-  return t;
+// ---------- Время ----------
+// TZ не задаётся, поэтому mktime() работает как timegm(): поля без сдвига.
+static time_t timegm_utc(struct tm* tm) { return mktime(tm); }
+
+static bool clockValueValid(uint64_t value) {
+  return value >= 1577836800ULL && value < 4102444800ULL; // 2020..2099
 }
 
 // ---------- PCF8563 ----------
@@ -296,50 +302,54 @@ static WebServer server(80);
 // ---------- HsLog ----------
 class HsLog {
 public:
-  heatshrink_encoder* enc = nullptr;
+  heatshrink_encoder* enc = nullptr;   // выделяется один раз
   File* file = nullptr;
-  uint32_t totalBytes = 0;
+  uint32_t outBytes = 0;               // сжатых байт принято картой
+  bool failed = false;                 // запись на карту не удалась
   uint8_t outbuf[4096];
 
   bool begin(File* f, uint8_t window_sz2 = 10, uint8_t lookahead_sz2 = 5) {
-    file = f; totalBytes = 0;
-    enc = heatshrink_encoder_alloc(window_sz2, lookahead_sz2);
+    if (!enc) enc = heatshrink_encoder_alloc(window_sz2, lookahead_sz2);
     if (!enc) return false;
     heatshrink_encoder_reset(enc);
+    file = f; outBytes = 0; failed = false;
     return true;
   }
   void write(const uint8_t* data, size_t len) {
-    if (!enc || !file) return;
-    totalBytes += len;
+    if (!enc || !file || failed) return;
     const uint8_t* p = data;
     size_t remaining = len;
     while (remaining > 0) {
       size_t sunk = 0;
-      if (heatshrink_encoder_sink(enc, (uint8_t*)p, remaining, &sunk) < 0) return;
+      if (heatshrink_encoder_sink(enc, (uint8_t*)p, remaining, &sunk) < 0) { failed = true; return; }
       p += sunk; remaining -= sunk;
       size_t total_polled = 0;
       HSE_poll_res pres;
       do {
         size_t polled = 0;
         pres = heatshrink_encoder_poll(enc, outbuf, sizeof(outbuf), &polled);
-        if (pres < 0) return;
-        if (polled > 0) file->write(outbuf, polled);
+        if (pres < 0) { failed = true; return; }
+        put(polled);
         total_polled += polled;
       } while (pres == HSER_POLL_MORE);
-      if (sunk == 0 && total_polled == 0) break;
+      if (failed || (sunk == 0 && total_polled == 0)) break;
     }
   }
   void end() {
     if (!enc || !file) return;
     HSE_finish_res fres = heatshrink_encoder_finish(enc);
-    while (fres == HSER_FINISH_MORE) {
+    while (fres == HSER_FINISH_MORE && !failed) {
       size_t polled = 0;
       if (heatshrink_encoder_poll(enc, outbuf, sizeof(outbuf), &polled) < 0) break;
-      if (polled > 0) file->write(outbuf, polled);
+      put(polled);
       fres = heatshrink_encoder_finish(enc);
     }
-    heatshrink_encoder_free(enc);
-    enc = nullptr; file = nullptr;
+    file = nullptr;
+  }
+private:
+  void put(size_t n) {
+    if (!n) return;
+    if (file->write(outbuf, n) != n) failed = true; else outBytes += n;
   }
 };
 static HsLog hsLog;
@@ -353,22 +363,19 @@ static String fmtDateTime(time_t t) {
 
 static void stopAp() { WiFi.softAPdisconnect(true); WiFi.mode(WIFI_OFF); apActive = false; }
 
-// ---------- Ожидание любого включённого канала ----------
-static bool anyBusActive() {
-  for (int i = 0; i < 2; i++) {
-    if (!busCfg[i].enabled) continue;
-    if ((uint32_t)(busCtx[i].rxCount - activityMark[i]) != 0) return true;
-  }
-  return false;
-}
-
-// ---------- Логирование ----------
+// ---------- Логирование (всё ниже вызывает только задача записи) ----------
 static void flushToSd() {
   if (!logFile || wlen == 0) return;
   hsLog.write(wbuf, wlen);
-  static const uint8_t END[4] = {0xFF,0xFF,0xFF,0xFF};
-  logFile.write(END, 4);
-  fileBytes = logFile.size(); wlen = 0; lastFlushMs = millis();
+  fileBytes = hsLog.outBytes; wlen = 0; lastFlushMs = millis();
+}
+
+// Сброс на карту: после него в каталоге записан актуальный размер файла.
+static void syncToSd() {
+  if (!logFile) return;
+  logFile.flush();
+  lastSyncMs = millis();
+  if (logFile.size() < hsLog.outBytes) hsLog.failed = true;   // карта не приняла данные
 }
 
 static void appendBuf(const uint8_t* d, size_t n) {
@@ -377,26 +384,33 @@ static void appendBuf(const uint8_t* d, size_t n) {
   wlen += n;
 }
 
+static char idxDir[16] = "";
+static int  nextIdx = -1;      // номер следующего файла; -1 = пересканировать папку
+
 static bool openLogFile() {
   if (logFile) { logFile.close(); logFile = File(); }
   time_t now = time(nullptr); struct tm tm; gmtime_r(&now, &tm);
   char dateDir[16]; snprintf(dateDir, sizeof(dateDir), "/%04d-%02d-%02d", tm.tm_year+1900, tm.tm_mon+1, tm.tm_mday);
-  if (!SD.exists(dateDir)) SD.mkdir(dateDir);
-  File d = SD.open(dateDir);
-  if (!d) return false;
-  int maxIdx = -1; File f = d.openNextFile();
-  while (f) {
-    int idx;
-    if (sscanf(f.name(), "can_%d.hs", &idx) == 1 && idx > maxIdx) maxIdx = idx;
-    f = d.openNextFile();
+  if (nextIdx < 0 || strcmp(idxDir, dateDir) != 0) {
+    if (!SD.exists(dateDir) && !SD.mkdir(dateDir)) return false;
+    File d = SD.open(dateDir);
+    if (!d) return false;
+    int maxIdx = -1; File f = d.openNextFile();
+    while (f) {
+      int idx;
+      if (sscanf(f.name(), "can_%d.hs", &idx) == 1 && idx > maxIdx) maxIdx = idx;
+      f = d.openNextFile();
+    }
+    d.close();
+    nextIdx = maxIdx + 1; strlcpy(idxDir, dateDir, sizeof(idxDir));
   }
-  d.close();
-  char path[48]; snprintf(path, sizeof(path), "%s/can_%04d.hs", dateDir, maxIdx + 1);
+  char path[48]; snprintf(path, sizeof(path), "%s/can_%04d.hs", dateDir, nextIdx);
   logFile = SD.open(path, FILE_WRITE);
-  if (!logFile) return false;
-  curLogPath = path; fileFrames = 0; fileBytes = 0;
+  if (!logFile) { nextIdx = -1; return false; }
+  nextIdx++;
+  strlcpy(curLogPath, path, sizeof(curLogPath)); fileFrames = 0; fileBytes = 0;
   uint8_t hdr[58]; memset(hdr, 0, sizeof(hdr));
-  memcpy(hdr, "C5CAN\0\0\0", 8); hdr[8] = 1; memcpy(hdr + 9, "0.2.5\0\0\0\0\0\0\0", 12); hdr[21] = 2;
+  memcpy(hdr, "C5CAN\0\0\0", 8); hdr[8] = 1; strncpy((char*)hdr + 9, FW_VERSION, 11); hdr[21] = 2;
   for (int i = 0; i < 2; i++) {
     int off = 22 + i * 14; hdr[off] = i; uint16_t br = busCfg[i].bitrate / 1000;
     hdr[off+1] = br & 0xFF; hdr[off+2] = (br >> 8) & 0xFF;
@@ -407,9 +421,10 @@ static bool openLogFile() {
   }
   uint32_t us = (uint32_t)esp_timer_get_time(); uint32_t sec = (uint32_t)time(nullptr);
   memcpy(hdr+50, &us, 4); memcpy(hdr+54, &sec, 4);
-  wlen = 0; if (!hsLog.begin(&logFile)) { logFile.close(); return false; }
-  hsLog.write(hdr, sizeof(hdr)); logFile.flush(); fileBytes = logFile.size();
-  lastAnchorMs = millis(); lastFlushMs = millis();
+  wlen = 0; if (!hsLog.begin(&logFile)) { logFile.close(); logFile = File(); return false; }
+  hsLog.write(hdr, sizeof(hdr));
+  lastAnchorMs = lastFlushMs = lastSyncMs = lastCanActivityMs = millis();
+  logOpen = true;
   Serial.printf("LOG: %s opened\n", path);
   return true;
 }
@@ -419,15 +434,9 @@ static void closeLogFile(uint8_t reason) {
   uint32_t us = (uint32_t)esp_timer_get_time();
   uint8_t rec[6]; memcpy(rec, &us, 4); rec[4] = 0x80 | reason; rec[5] = 0;
   appendBuf(rec, 6); flushToSd(); hsLog.end();
-  logFile.flush(); logFile.close(); logFile = File();
-  Serial.printf("LOG: closed %s (%u frames)\n", curLogPath.c_str(), (unsigned)fileFrames);
-  curLogPath = "";
-}
-
-static void encodeFrame(const Rec* r) {
-  uint8_t rec[10 + 64];
-  memcpy(rec, &r->ts_us, 4); rec[4] = r->bus_fl; memcpy(rec+5, &r->id, 4); rec[9] = r->len;
-  memcpy(rec + 10, r->data, r->len); appendBuf(rec, 10 + r->len); fileFrames++; totalFrames++;
+  logFile.flush(); logFile.close(); logFile = File(); logOpen = false;
+  Serial.printf("LOG: closed %s (%u frames)\n", curLogPath, (unsigned)fileFrames);
+  curLogPath[0] = 0;
 }
 
 static void writeAnchor() {
@@ -439,23 +448,34 @@ static void writeAnchor() {
 // ---------- CAN ----------
 static bool IRAM_ATTR onRx(twai_node_handle_t h, const twai_rx_done_event_data_t*, void* ctx) {
   BusCtx* b = (BusCtx*)ctx;
-  uint32_t head = b->head, next = (head + 1) & 511;
-  uint8_t discard[64];
-  bool full = next == b->tail;
-  twai_frame_t f; memset(&f, 0, sizeof(f));
-  f.buffer = full ? discard : b->ring[head].data; f.buffer_len = 64;
-  if (twai_node_receive_from_isr(h, &f) != ESP_OK) return false;
-  if (full) { b->dropCount++; return false; }
-  if (f.header.fdf && !busCfg[b->busIndex].fd_mode) return false;
   uint32_t us = (uint32_t)esp_timer_get_time();
+  uint8_t rec[REC_MAX];
+  twai_frame_t f; memset(&f, 0, sizeof(f));
+  f.buffer = rec + REC_HDR; f.buffer_len = 64;
+  if (twai_node_receive_from_isr(h, &f) != ESP_OK) return false;
+  b->rxCount = b->rxCount + 1;
+  if (!captureOn) return false;                                   // пауза: кадр не нужен
+  if (f.header.fdf && !busCfg[b->busIndex].fd_mode) return false;
+  uint8_t len = f.header.fdf ? twaifd_dlc2len(f.header.dlc) : (f.header.dlc > 8 ? 8 : f.header.dlc);
+  uint32_t need = REC_HDR + len, head = b->head;
+  if (need > RING_MASK - ((head - b->tail) & RING_MASK)) { b->dropCount = b->dropCount + 1; return false; }
   uint8_t busfl = b->busIndex;
   if (f.header.ide) busfl |= 0x08;
   if (f.header.rtr) busfl |= 0x10;
   if (f.header.fdf) busfl |= 0x20;
   if (f.header.brs) busfl |= 0x40;
-  b->ring[head].ts_us = us; b->ring[head].id = f.header.id; b->ring[head].bus_fl = busfl;
-  b->ring[head].len = f.header.fdf ? twaifd_dlc2len(f.header.dlc) : (f.header.dlc > 8 ? 8 : f.header.dlc);
-  b->head = next; b->rxCount++;
+  uint32_t id = f.header.id;
+  memcpy(rec, &us, 4); rec[4] = busfl; memcpy(rec + 5, &id, 4); rec[9] = len;
+  uint32_t first = RING_BYTES - head; if (first > need) first = need;
+  memcpy(b->ring + head, rec, first);
+  if (need > first) memcpy(b->ring, rec + first, need - first);
+  b->head = (head + need) & RING_MASK;
+  return false;
+}
+
+static bool IRAM_ATTR onBusError(twai_node_handle_t, const twai_error_event_data_t*, void* ctx) {
+  BusCtx* b = (BusCtx*)ctx;
+  b->errCount = b->errCount + 1;
   return false;
 }
 
@@ -478,7 +498,7 @@ static bool startBus(BusCtx* b, uint8_t idx, const BusConfig& config) {
            (unsigned long)bitrate, (unsigned long)fd_bitrate);
     return false;
   }
-  twai_event_callbacks_t cb; memset(&cb, 0, sizeof(cb)); cb.on_rx_done = onRx;
+  twai_event_callbacks_t cb; memset(&cb, 0, sizeof(cb)); cb.on_rx_done = onRx; cb.on_error = onBusError;
   e = twai_node_register_event_callbacks(b->node, &cb, b);
   if (e == ESP_OK) e = twai_node_enable(b->node);
   if (e != ESP_OK) {
@@ -495,22 +515,109 @@ static bool startBus(BusCtx* b, uint8_t idx, const BusConfig& config) {
 static bool ringHasData() { return busCtx[0].tail != busCtx[0].head || busCtx[1].tail != busCtx[1].head; }
 static void drainToDummy() { for (int i = 0; i < 2; i++) busCtx[i].tail = busCtx[i].head; }
 
+static void ringGet(const BusCtx* b, uint32_t pos, uint8_t* dst, uint32_t n) {
+  uint32_t first = RING_BYTES - pos; if (first > n) first = n;
+  memcpy(dst, b->ring + pos, first);
+  if (n > first) memcpy(dst + first, b->ring, n - first);
+}
+
+// Слияние двух колец по метке времени в буфер лога.
 static void dispatch() {
   bool any = false;
+  uint8_t rec[REC_MAX];
   while (true) {
     bool h0 = busCtx[0].tail != busCtx[0].head, h1 = busCtx[1].tail != busCtx[1].head;
     if (!h0 && !h1) break;
-    any = true; int pick;
+    int pick;
     if (h0 && h1) {
-      int32_t d = (int32_t)(busCtx[0].ring[busCtx[0].tail].ts_us - busCtx[1].ring[busCtx[1].tail].ts_us);
-      pick = (d <= 0) ? 0 : 1;
+      uint32_t t0, t1;
+      ringGet(&busCtx[0], busCtx[0].tail, (uint8_t*)&t0, 4);
+      ringGet(&busCtx[1], busCtx[1].tail, (uint8_t*)&t1, 4);
+      pick = ((int32_t)(t0 - t1) <= 0) ? 0 : 1;
     } else { pick = h0 ? 0 : 1; }
     BusCtx* b = &busCtx[pick];
-    encodeFrame((Rec*)&b->ring[b->tail]);
-    b->tail = (b->tail + 1) & 511;
+    uint32_t tail = b->tail;
+    ringGet(b, tail, rec, REC_HDR);
+    uint8_t len = rec[9];
+    if (len > 64) { b->tail = b->head; continue; }   // не должно случаться: сброс кольца
+    ringGet(b, (tail + REC_HDR) & RING_MASK, rec + REC_HDR, len);
+    appendBuf(rec, REC_HDR + len); fileFrames++; totalFrames++;
+    b->tail = (tail + REC_HDR + len) & RING_MASK;
+    any = true;
   }
   if (any) lastCanActivityMs = millis();
 }
+
+// ---------- SD и задача записи ----------
+static bool initSD(bool quiet) {
+  SPI.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
+  bool ok = SD.begin(PIN_SD_CS, SPI, SD_SPI_HZ) && SD.cardType() != CARD_NONE;
+  if (!ok) { SD.end(); if (!quiet) errLog("SD: init failed or no card"); }
+  sdReady = ok; nextIdx = -1;
+  return ok;
+}
+
+// Сбой записи: закрыть файл, отмонтировать карту; задача записи повторит монтирование.
+static void sdFailure(const char* what) {
+  sdReady = false; sdFailCount++;
+  hsLog.file = nullptr; wlen = 0;
+  if (logFile) { logFile.close(); logFile = File(); }
+  logOpen = false; curLogPath[0] = 0;
+  SD.end();
+  lastSdRetryMs = millis();
+  errLog("SD: %s; remount retry every %lu s", what, SD_RETRY_MS / 1000UL);
+}
+
+static void loggerTaskFn(void*) {
+  for (;;) {
+    if (pauseMask) {
+      if (!pauseAck) {
+        captureOn = false;
+        if (logFile) { if (sdReady) dispatch(); closeLogFile(3); }
+        drainToDummy();
+        pauseAck = true;
+      }
+      vTaskDelay(pdMS_TO_TICKS(10)); continue;
+    }
+    pauseAck = false;
+    if (!sdReady) {
+      captureOn = false; drainToDummy();
+      if (millis() - lastSdRetryMs >= SD_RETRY_MS) {
+        lastSdRetryMs = millis();
+        if (initSD(true)) Serial.println("SD: mounted");
+      }
+      vTaskDelay(pdMS_TO_TICKS(50)); continue;
+    }
+    captureOn = true;
+    if (!logFile) {
+      // Кадры ждут в кольце: первый кадр после тишины попадает в новый файл.
+      if (!ringHasData()) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
+      if (!openLogFile()) { sdFailure("cannot open log file"); continue; }
+    }
+    dispatch();
+    uint32_t now = millis();
+    if (fileBytes >= LOG_FILE_MAX) closeLogFile(1);
+    else if (now - lastCanActivityMs > LOG_IDLE_CLOSE_MS) closeLogFile(2);
+    else {
+      if (now - lastAnchorMs > LOG_ANCHOR_MS) { writeAnchor(); lastAnchorMs = now; }
+      if (wlen > 0 && now - lastFlushMs > LOG_FLUSH_MS) flushToSd();
+      if (now - lastSyncMs > LOG_SYNC_MS) syncToSd();
+    }
+    if (hsLog.failed) { sdFailure("log write failed"); continue; }
+    vTaskDelay(1);
+  }
+}
+
+// Пауза записи из loop(): ждём, пока задача закроет файл.
+static void loggerPause(uint8_t bit) {
+  pauseMask |= bit;
+  uint32_t t0 = millis();
+  while (!pauseAck && millis() - t0 < 5000) delay(2);
+}
+static void loggerResume(uint8_t bit) { pauseMask &= ~bit; }
+
+// Любая работа портала с картой или wbuf — только на паузе.
+static void portalPause() { hadClient = true; loggerPause(PAUSE_PORTAL); }
 
 // ---------- Портал ----------
 const char* PAGE_STYLE =
@@ -533,6 +640,13 @@ String htmlHead(const String& title) {
          String(uiEn ? "Русский" : "English") + "</button></form>";
 }
 
+// Длинные страницы отдаются кусками, без сборки в одну String.
+static void pageBegin(const String& title) {
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/html; charset=utf-8", htmlHead(title));
+}
+static void pageEnd() { server.sendContent("</body></html>"); server.sendContent(""); }
+
 void handleSetLang() {
   saveUiLanguage(server.arg("lang") == "en");
   String back = server.arg("back");
@@ -552,6 +666,7 @@ void handleDeleteDay() {
   String body = server.arg("date");
   body.trim();
   if (!isValidDateFolder(body)) { server.send(400, "text/plain", "bad date"); return; }
+  portalPause(); nextIdx = -1;
   String path = "/" + body;
   File dir = SD.open(path);
   if (!dir) { server.send(404, "text/plain", "Folder not found"); return; }
@@ -570,9 +685,8 @@ void handleRoot() {
   time_t rtcT = rtc.present ? rtc.now() : 0;
   String state;
   if (!sdReady) state = TR("НЕТ SD", "NO SD");
-  else if (paused) state = TR("ПАУЗА (портал)", "PAUSED (portal)");
-  else if (logFile) state = TR("ЗАПИСЬ", "LOGGING");
-  else if (anyBusActive()) state = TR("ОЖИДАНИЕ", "IDLE");
+  else if (pauseMask) state = TR("ПАУЗА (портал)", "PAUSED (portal)");
+  else if (logOpen) state = TR("ЗАПИСЬ", "LOGGING");
   else state = TR("ЖДУ CAN", "WAITING FOR CAN");
 
   String busStatus;
@@ -587,17 +701,21 @@ void handleRoot() {
     }
     busStatus += "</li>";
   }
+  String rxStatus;
+  for (int i = 0; i < 2; i++)
+    rxStatus += "<li>" + TR("Принято CAN", "RX CAN") + String(i) + ": " + String((uint32_t)busCtx[i].rxCount) +
+      " (" + TR("потеряно ", "dropped ") + String((uint32_t)busCtx[i].dropCount) +
+      ", " + TR("ошибок шины ", "bus errors ") + String((uint32_t)busCtx[i].errCount) + ")</li>";
   String html = htmlHead(TR("Сниффер C5", "C5 Sniffer")) +
     "<h2>" + TR("Состояние", "Status") + "</h2><ul>"
     "<li>" + TR("Состояние", "State") + ": <b>" + state + "</b></li>"
     "<li>" + TR("RTC", "RTC") + ": " + (rtc.present ? fmtDateTime(rtcT) : "not found") + "</li>"
     "<li>" + TR("Heap", "Heap") + ": " + String(ESP.getFreeHeap() / 1024) + " KB</li>"
     "<li>" + TR("SD", "SD") + ": " + (sdReady ? TR("OK", "OK") : TR("ОШИБКА", "FAIL")) + "</li>"
-    "<li>" + TR("Файл", "File") + ": " + (curLogPath.length() ? curLogPath : "—") + "</li>"
+    "<li>" + TR("Сбоев SD", "SD failures") + ": " + String(sdFailCount) + "</li>"
+    "<li>" + TR("Файл", "File") + ": " + (curLogPath[0] ? String(curLogPath) : String("—")) + "</li>"
     "<li>" + TR("Кадров в файле", "Frames in file") + ": " + String(fileFrames) + "</li>"
-    "<li>" + TR("Принято CAN0", "RX CAN0") + ": " + String((uint32_t)busCtx[0].rxCount) + " (drop " + String((uint32_t)busCtx[0].dropCount) + ")</li>"
-    "<li>" + TR("Принято CAN1", "RX CAN1") + ": " + String((uint32_t)busCtx[1].rxCount) + " (drop " + String((uint32_t)busCtx[1].dropCount) + ")</li>"
-    + busStatus + "</ul><p><a href='/config'>" + TR("Настройки шин", "Bus settings") + "</a></p>"
+    + rxStatus + busStatus + "</ul><p><a href='/config'>" + TR("Настройки шин", "Bus settings") + "</a></p>"
     "<p><a href='/logs'>" + TR("Логи на карте", "Logs on card") + "</a></p>"
     "<p><a href='/errors'>" + TR("Журнал ошибок", "Error log") + "</a></p>"
     "<p><a href='/clock'>" + TR("Дата и время", "Date and time") + "</a></p>"
@@ -688,15 +806,12 @@ void handleConfigSave() {
   }
   memcpy(busCfg, next, sizeof(busCfg));
   server.send(200, "text/plain; charset=utf-8", TR("Сохранено, перезагрузка...", "Saved, rebooting..."));
+  portalPause();   // закрыть лог перед перезагрузкой
   delay(500); ESP.restart();
 }
 
 // ---------- Установка часов: вручную или часы телефона/браузера ----------
 // Calendar fields represent local wall time. No time-zone conversion.
-static bool clockValueValid(uint64_t value) {
-  return value >= 1577836800ULL && value < 4102444800ULL; // local years 2020..2099
-}
-
 static bool parseClockLocal(const String& text, time_t* out) {
   size_t n = text.length();
   if (n != 16 && n != 19) return false;
@@ -754,12 +869,12 @@ void handleClockPage() {
 
 void handleClockSet() {
   if (sdTest.running) { server.send(409, "text/plain; charset=utf-8", TR("Дождитесь завершения теста SD", "Wait for the SD test to finish")); return; }
-  time_t epoch;
+  time_t epoch = 0;
   if (!parseClockLocal(server.arg("dt"), &epoch)) {
     server.send(400, "text/plain; charset=utf-8", TR("Некорректные дата/время: допустимы 2020–2099 годы", "Invalid date/time: supported years are 2020–2099")); return;
   }
   // The clock must not jump inside an open log, even on the first HTTP request.
-  hadClient = true; paused = true; closeLogFile(3); drainToDummy();
+  portalPause();
   struct timeval tv = { epoch, 0 };
   if (settimeofday(&tv, nullptr) != 0) {
     server.send(500, "text/plain; charset=utf-8", TR("Не удалось установить системное время", "Cannot set the system clock")); return;
@@ -769,7 +884,6 @@ void handleClockSet() {
     time_t check = rtc.now();
     rtcSaved = !rtc.lostPower() && check >= epoch && check <= epoch + 2;
   }
-  for (int i = 0; i < 2; i++) activityMark[i] = busCtx[i].rxCount;
   String message = rtcSaved ? TR("Время установлено: PCF8563 и системные часы обновлены.", "Time set: PCF8563 and system clock updated.") :
     TR("Системное время установлено, но в RTC сохранить не удалось (модуль отсутствует или ошибка I2C).", "System time set, but RTC persistence failed (missing module or I2C error).");
   String html = htmlHead(TR("Время установлено", "Time set")) + "<h2>" + message + "</h2><p>" + TR("Местное время: ", "Local time: ") + fmtDateTime(epoch) +
@@ -788,8 +902,6 @@ static void sdTestFinish(const String& error) {
   if (error.length()) sdTest.error = error;
   sdTest.stage = sdTest.error.length() ? 5 : 4;
   sdTest.running = false;
-  drainToDummy();
-  for (int i = 0; i < 2; i++) activityMark[i] = busCtx[i].rxCount;
   // Keep the normal portal pause. loop() resumes recording after disconnect.
 }
 
@@ -805,12 +917,12 @@ static void sdTestStep() {
   if (sdTest.stage == 1) {
     for (size_t k = 0; k < 1024; k++) sdTestBuf[k] = sdPatternWord(sdTest.index++);
     uint32_t t = micros();
-    size_t n = sdTest.file.write((uint8_t*)sdTestBuf, sizeof(sdTestBuf));
+    size_t n = sdTest.file.write((uint8_t*)sdTestBuf, SD_TEST_BLOCK);
     uint32_t dt = micros() - t;
     if (dt > sdTest.maxWriteUs) sdTest.maxWriteUs = dt;
     if (dt > 50000) sdTest.slowWrites++;
     sdTest.written += n;
-    if (n != sizeof(sdTestBuf) || sdTest.file.getWriteError()) {
+    if (n != SD_TEST_BLOCK || sdTest.file.getWriteError()) {
       sdTest.failures++; sdTestFinish(TR("Ошибка записи 4 КБ", "4 KB write failed")); return;
     }
     if (sdTest.written >= SD_TEST_BYTES) {
@@ -824,8 +936,8 @@ static void sdTestStep() {
       sdTest.stage = 2; sdTest.index = 0; sdTest.stageStart = millis();
     }
   } else if (sdTest.stage == 2) {
-    int n = sdTest.file.read((uint8_t*)sdTestBuf, sizeof(sdTestBuf));
-    if (n != (int)sizeof(sdTestBuf)) { sdTest.failures++; sdTestFinish(TR("Короткое чтение", "Short read")); return; }
+    int n = sdTest.file.read((uint8_t*)sdTestBuf, SD_TEST_BLOCK);
+    if (n != SD_TEST_BLOCK) { sdTest.failures++; sdTestFinish(TR("Короткое чтение", "Short read")); return; }
     sdTest.read += n;
     for (size_t k = 0; k < 1024; k++)
       if (sdTestBuf[k] != sdPatternWord(sdTest.index++)) sdTest.badWords++;
@@ -867,8 +979,7 @@ void handleSdTestStart() {
   if (sdTest.running) { server.send(409, "text/plain", "Test already running"); return; }
   if (!sdReady || safeMode) { server.send(503, "text/plain", "SD unavailable"); return; }
   // Close the log before any benchmark writes, even on the first HTTP request.
-  hadClient = true;
-  paused = true; closeLogFile(3); drainToDummy();
+  portalPause();
   if (SD.totalBytes() < SD.usedBytes() || SD.totalBytes() - SD.usedBytes() < 5UL * 1024UL * 1024UL) {
     server.send(507, "text/plain; charset=utf-8", TR("Нужно минимум 5 МиБ свободного места", "At least 5 MiB free space required")); return;
   }
@@ -964,6 +1075,7 @@ bool dlSendAll(WiFiClient& client, const uint8_t* data, size_t len) {
 void handleDownloadTar() {
   if (sdTest.running) { server.send(409, "text/plain", "SD test running; wait until completion"); return; }
   String date = server.arg("date");
+  portalPause();
   if (!isValidDateFolder(date) || !SD.exists("/" + date)) {
     server.send(404, "text/plain", "Folder not found"); return;
   }
@@ -988,7 +1100,6 @@ void handleDownloadTar() {
   WiFiClient client = server.client();
   bool ok = true;
   uint8_t header[512];
-  uint8_t buf[1024];
 
   dir = SD.open("/" + date);
   f = dir.openNextFile();
@@ -1002,23 +1113,22 @@ void handleDownloadTar() {
       if (!dlSendAll(client, header, 512)) { ok = false; break; }
       uint32_t rem = sz;
       while (rem > 0 && ok) {
-        size_t toRead = rem < sizeof(buf) ? rem : sizeof(buf);
-        f.read(buf, toRead);
-        if (!dlSendAll(client, buf, toRead)) ok = false;
+        size_t toRead = rem < sizeof(wbuf) ? rem : sizeof(wbuf);
+        if (f.read(wbuf, toRead) != toRead || !dlSendAll(client, wbuf, toRead)) ok = false;   // wbuf свободен: запись на паузе
         rem -= toRead;
       }
-      if (rem == 0 && (sz % 512) != 0) {
+      if (ok && (sz % 512) != 0) {
         uint32_t pad = 512 - (sz % 512);
-        memset(buf, 0, pad);
-        if (!dlSendAll(client, buf, pad)) ok = false;
+        memset(wbuf, 0, pad);
+        if (!dlSendAll(client, wbuf, pad)) ok = false;
       }
     }
     f = dir.openNextFile();
   }
   dir.close();
   if (ok) {
-    memset(buf, 0, 1024);
-    dlSendAll(client, buf, 1024);
+    memset(wbuf, 0, 1024);
+    dlSendAll(client, wbuf, 1024);
   }
   delay(20);
   client.stop();
@@ -1030,6 +1140,7 @@ void handleDownload() {
   if (!path.startsWith("/") || path.indexOf("..") != -1) {
     server.send(400, "text/plain", "Invalid path"); return;
   }
+  portalPause();
   File f = SD.open(path, FILE_READ);
   if (!f || f.isDirectory()) {
     server.send(404, "text/plain", "File not found"); return;
@@ -1039,25 +1150,25 @@ void handleDownload() {
   server.setContentLength(f.size());
   server.send(200, "application/octet-stream", "");
   WiFiClient client = server.client();
-  uint8_t buf[4096];
-  while (f.available() && client.connected()) {
-    size_t n = f.read(buf, sizeof(buf));
-    if (n > 0) client.write(buf, n);
+  while (f.available()) {
+    size_t n = f.read(wbuf, sizeof(wbuf));                          // wbuf свободен: запись на паузе
+    if (n == 0 || !dlSendAll(client, wbuf, n)) break;
   }
   f.close(); delay(20); client.stop();
 }
 
 void handleLogsPage() {
   String date = server.arg("date");
-  String html = htmlHead(TR("Логи", "Logs"));
+  portalPause();
 
   if (date.length() > 0) {
     if (!isValidDateFolder(date) || !SD.exists("/" + date)) {
       server.send(404, "text/plain", "Folder not found"); return;
     }
-    html += "<h2>" + TR("Логи за ", "Logs for ") + date + "</h2>"
+    pageBegin(TR("Логи", "Logs"));
+    server.sendContent("<h2>" + TR("Логи за ", "Logs for ") + date + "</h2>"
             "<p><a href='/logs'>&larr; " + TR("Назад к списку дат", "Back to dates") + "</a> | "
-            "<a href='/download_tar?date=" + date + "'>" + TR("Скачать весь день (TAR)", "Download whole day (TAR)") + "</a></p><ul>";
+            "<a href='/download_tar?date=" + date + "'>" + TR("Скачать весь день (TAR)", "Download whole day (TAR)") + "</a></p><ul>");
     File dir = SD.open("/" + date);
     if (dir) {
       File f = dir.openNextFile();
@@ -1066,16 +1177,17 @@ void handleLogsPage() {
           String fname = String(f.name());
           if (fname.lastIndexOf('/') != -1) fname = fname.substring(fname.lastIndexOf('/') + 1);
           size_t sz = f.size();
-          html += "<li>" + fname + " (" + String(sz / 1024) + " KB) — <a href='/download?file=/" + date + "/" + fname + "'>" + TR("Скачать", "Download") + "</a></li>";
+          server.sendContent("<li>" + fname + " (" + String(sz / 1024) + " KB) — <a href='/download?file=/" + date + "/" + fname + "'>" + TR("Скачать", "Download") + "</a></li>");
         }
         f = dir.openNextFile();
       }
       dir.close();
     }
-    html += "</ul>";
+    server.sendContent("</ul>");
   } else {
-    html += "<h2>" + TR("Логи по датам", "Logs by date") + "</h2>"
-            "<p><a href='/'>&larr; " + TR("На главную", "Home") + "</a></p>";
+    pageBegin(TR("Логи", "Logs"));
+    server.sendContent("<h2>" + TR("Логи по датам", "Logs by date") + "</h2>"
+            "<p><a href='/'>&larr; " + TR("На главную", "Home") + "</a></p>");
     File root = SD.open("/");
     bool found = false;
     if (root) {
@@ -1086,52 +1198,50 @@ void handleLogsPage() {
           if (dname.lastIndexOf('/') != -1) dname = dname.substring(dname.lastIndexOf('/') + 1);
           if (isValidDateFolder(dname)) {
             found = true;
-            html += "<div class='fold'><b>" + dname + "</b> — "
+            server.sendContent("<div class='fold'><b>" + dname + "</b> — "
                     "<a href='/logs?date=" + dname + "'>" + TR("Открыть", "Open") + "</a> | "
                     "<a href='/download_tar?date=" + dname + "'>" + TR("Скачать TAR", "Download TAR") + "</a> | "
                     "<form style='display:inline' action='/api/delete-day' method='POST' onsubmit=\"return confirm('" + TR("Удалить папку?", "Delete folder?") + "')\">"
                     "<input type='hidden' name='date' value='" + dname + "'>"
-                    "<button type='submit' style='border:none;background:none;color:#c62828;cursor:pointer'>" + TR("Удалить", "Delete") + "</button></form></div>";
+                    "<button type='submit' style='border:none;background:none;color:#c62828;cursor:pointer'>" + TR("Удалить", "Delete") + "</button></form></div>");
           }
         }
         d = root.openNextFile();
       }
       root.close();
     }
-    if (!found) html += "<p>" + TR("Логов пока нет", "No logs yet") + "</p>";
+    if (!found) server.sendContent("<p>" + TR("Логов пока нет", "No logs yet") + "</p>");
   }
-  html += "</body></html>";
-  server.send(200, "text/html; charset=utf-8", html);
+  pageEnd();
 }
 
 void handleErrorsPage() {
-  String html = htmlHead(TR("Ошибки", "Errors")) + "<h2>" + TR("Журнал ошибок", "Error log") + "</h2>"
-    "<p><a href='/'>&larr; " + TR("на главную", "home") + "</a></p>";
-  if (SD.exists(ERRLOG_PATH)) {
-    File f = SD.open(ERRLOG_PATH);
-    if (f) {
-      html += "<pre style='white-space:pre-wrap;font-size:12px;background:#161616;padding:10px;'>";
-      while (f.available()) html += (char)f.read();
-      f.close(); html += "</pre>";
+  portalPause();
+  pageBegin(TR("Ошибки", "Errors"));
+  server.sendContent("<h2>" + TR("Журнал ошибок", "Error log") + "</h2>"
+    "<p><a href='/'>&larr; " + TR("на главную", "home") + "</a></p>");
+  File f = sdReady ? SD.open(ERRLOG_PATH) : File();
+  if (f) {
+    server.sendContent("<pre style='white-space:pre-wrap;font-size:12px;background:#161616;padding:10px;'>");
+    char block[513];
+    size_t n;
+    while ((n = f.read((uint8_t*)block, sizeof(block) - 1)) > 0) {
+      block[n] = 0;
+      server.sendContent(htmlEscape(String(block)));
     }
-    html += "<form action='/api/delete-errors' method='POST'><button type='submit' style='border-color:#c62828;color:#ff6b6b'>" + TR("Очистить", "Clear") + "</button></form>";
+    f.close();
+    server.sendContent("</pre><form action='/api/delete-errors' method='POST'><button type='submit' style='border-color:#c62828;color:#ff6b6b'>" + TR("Очистить", "Clear") + "</button></form>");
   } else {
-    html += "<p>" + TR("Ошибок нет", "No errors") + "</p>";
+    server.sendContent("<p>" + TR("Ошибок нет", "No errors") + "</p>");
   }
-  server.send(200, "text/html; charset=utf-8", html);
+  pageEnd();
 }
 
 void handleDeleteErrors() {
   if (sdTest.running) { server.send(409, "text/plain", "SD test running; wait until completion"); return; }
+  portalPause();
   SD.remove(ERRLOG_PATH); SD.remove(ERRLOG_OLD_PATH);
   server.sendHeader("Location", "/errors"); server.send(303);
-}
-
-static void initSD() {
-  SPI.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
-  if (!SD.begin(PIN_SD_CS, SPI, SD_SPI_HZ)) { sdReady = false; errLog("SD: init failed"); return; }
-  if (SD.cardType() == CARD_NONE) { sdReady = false; errLog("SD: no card"); return; }
-  sdReady = true;
 }
 
 static void enterSafeMode() {
@@ -1140,8 +1250,8 @@ static void enterSafeMode() {
   safeMode = true;
   Serial.println("=== SAFE MODE ===");
   for (int i = 0; i < 2; i++) if (busCtx[i].node) twai_node_disable(busCtx[i].node);
-  if (logFile) closeLogFile(3);
-  flushToSd(); SD.end(); sdReady = false;
+  loggerPause(PAUSE_SAFE);   // задача допишет очередь и закроет лог
+  SD.end(); sdReady = false;
   if (apActive) stopAp();
   Serial.println("Card is safe to remove. Press RESET to continue.");
 }
@@ -1169,8 +1279,8 @@ static void resumeAfterSleepCancelled() {
   for (int i = 0; i < 2; i++) {
     if (busCtx[i].node && twai_node_enable(busCtx[i].node) != ESP_OK)
       errLog("CAN%d: resume after cancelled sleep failed", i);
-    activityMark[i] = busCtx[i].rxCount;
   }
+  loggerResume(PAUSE_SLEEP);
 }
 
 static void goToSleepUntilAccOn() {
@@ -1195,10 +1305,9 @@ static void goToSleepUntilAccOn() {
     }
     stopped |= 1 << i;
   }
-  // Producers are stopped: drain a finite queue, finish the compressor.
-  if (logFile && !paused && sdReady) dispatch();
-  else drainToDummy();
-  closeLogFile(3);  // existing shutdown reason, compatible with unpacker
+  // Producers are stopped: the logger task drains the queue, finishes the
+  // compressor and closes the file (reason 3, compatible with unpacker).
+  loggerPause(PAUSE_SLEEP);
   // SD finalisation can take time: check again before committing to sleep.
   if (sleepBlocked()) { resumeAfterSleepCancelled(); return; }
   server.stop();
@@ -1224,22 +1333,39 @@ static void sleepLoop() {
 
 void setup() {
   Serial.begin(115200);
-  uint32_t t0 = millis(); while (!Serial && millis() - t0 < 3000) delay(10);
-  Serial.println("\n=== dual_can_fd_sniffer 0.2.5 ===");
   pinMode(PIN_BOOT, INPUT_PULLUP);
   pinMode(PIN_ACC, INPUT_PULLUP);
-  
+  errMutex = xSemaphoreCreateMutex();
+
   loadUiLanguage();
   loadConfig();
 
-  Wire.begin(PIN_RTC_SDA, PIN_RTC_SCL, 100000);
-  if (rtc.begin(&Wire) && !rtc.lostPower()) {
-    time_t t = rtc.now(); struct timeval tv = { t, 0 }; settimeofday(&tv, nullptr);
-    Serial.printf("RTC: %s\n", fmtDateTime(t).c_str());
-  } else if (!rtc.present) { Serial.println("RTC: not found"); }
+  // CAN запускается первым: кадры пробуждения шины ждут в кольцах,
+  // пока стартуют RTC и SD.
+  if (busCfg[0].enabled) startBus(&busCtx[0], 0, busCfg[0]);
+  if (busCfg[1].enabled) startBus(&busCtx[1], 1, busCfg[1]);
+  captureOn = true;
 
-  initSD();
-  if (!errMutex) errMutex = xSemaphoreCreateMutex();
+  Wire.begin(PIN_RTC_SDA, PIN_RTC_SCL, 100000);
+  time_t rtcTime = 0;
+  bool rtcOk = rtc.begin(&Wire) && !rtc.lostPower();
+  if (rtcOk) {
+    rtcTime = rtc.now();
+    rtcOk = clockValueValid((uint64_t)rtcTime);   // 0 при сбое I2C не ставит 1970 год
+    if (rtcOk) { struct timeval tv = { rtcTime, 0 }; settimeofday(&tv, nullptr); }
+  }
+
+  initSD(false);
+  for (int i = 0; i < 2; i++)   // ошибки запуска CAN попадают в журнал на карте
+    if (busCfg[i].enabled && !busCtx[i].node) errLog("CAN%d: not running after boot", i);
+  xTaskCreate(loggerTaskFn, "logger", 10240, nullptr, 3, nullptr);
+
+  // Запись уже идёт. Монитор порта ждём, только если подключён USB-хост.
+  if (usbHostConnected()) { uint32_t t0 = millis(); while (!Serial && millis() - t0 < 1500) delay(10); }
+  Serial.println("\n=== dual_can_fd_sniffer " FW_VERSION " ===");
+  if (rtcOk) Serial.printf("RTC: %s\n", fmtDateTime(rtcTime).c_str());
+  else Serial.println(rtc.present ? "RTC: time invalid" : "RTC: not found");
+  Serial.printf("SD: %s\n", sdReady ? "OK" : "FAIL");
 
 // --- WiFi 5 ГГц (Wi-Fi 6 / 802.11ax) ---
 WiFi.mode(WIFI_AP);
@@ -1282,57 +1408,28 @@ apActive = apOk;
   server.on("/errors", handleErrorsPage);
   server.on("/api/delete-errors", HTTP_POST, handleDeleteErrors);
   server.begin();
-
-  if (busCfg[0].enabled) startBus(&busCtx[0], 0, busCfg[0]);
-  if (busCfg[1].enabled) startBus(&busCtx[1], 1, busCfg[1]);
-  drainToDummy();
 }
 
+// loop(): портал, кнопка, сон. Запись идёт в задаче loggerTaskFn.
 void loop() {
   pollBootButton();
   if (safeMode) { sleepLoop(); delay(100); return; }
-  server.handleClient();
 
   if (apActive) {
-    int n = WiFi.softAPgetStationNum();
-    if (n > 0) {
-      if (!paused) {
-        for (int i = 0; i < 2; i++) activityMark[i] = busCtx[i].rxCount;
-        closeLogFile(3);
-        drainToDummy();
-        paused = true;
-      }
-      hadClient = true;
-    } else {
-      if (sdTest.running) { /* keep portal available until the test completes */ }
-      else if (hadClient) { stopAp(); paused = false; }
+    static uint32_t lastStaPoll = 0;
+    if (millis() - lastStaPoll >= STA_POLL_MS) {
+      lastStaPoll = millis();
+      if (WiFi.softAPgetStationNum() > 0) {
+        if (!(pauseMask & PAUSE_PORTAL)) portalPause();
+        hadClient = true;
+      } else if (sdTest.running) { /* keep portal available until the test completes */ }
+      else if (hadClient) { stopAp(); loggerResume(PAUSE_PORTAL); }
       else if (millis() - apStartMs > AP_TIMEOUT_MS) stopAp();
     }
+    if (apActive) server.handleClient();
   }
 
-  // Run before all logging early returns, including absent SD / silent CAN.
   sdTestStep();
   sleepLoop();
-  if (!sdReady || paused) { drainToDummy(); delay(sdTest.running ? 1 : 20); return; }
-  if (!logFile) {
-    if (!anyBusActive()) { drainToDummy(); delay(30); return; }
-    if (!openLogFile()) { drainToDummy(); delay(1000); return; }
-    for (int i = 0; i < 2; i++) activityMark[i] = busCtx[i].rxCount;
-  }
-
-  dispatch();
-
-  // fileBytes is the compressed file size, refreshed by flushToSd().
-  if (logFile && fileBytes >= LOG_FILE_MAX) {
-    for (int i = 0; i < 2; i++) activityMark[i] = busCtx[i].rxCount;
-    closeLogFile(1);
-  }
-  if (logFile && lastCanActivityMs && millis() - lastCanActivityMs > LOG_IDLE_CLOSE_MS) {
-    for (int i = 0; i < 2; i++) activityMark[i] = busCtx[i].rxCount;
-    closeLogFile(2);
-  }
-  if (logFile && millis() - lastAnchorMs > LOG_ANCHOR_MS) { writeAnchor(); lastAnchorMs = millis(); }
-  if (logFile && wlen > 0 && millis() - lastFlushMs > LOG_FLUSH_MS) flushToSd();
-
-  delay(1);
+  delay(apActive || sdTest.running ? 1 : 20);
 }
