@@ -37,6 +37,8 @@ extern "C" {
 #define PIN_ACC         0  // PC817 collector; external 10k pull-up to ESP 3V3
 #define ACC_ON_LEVEL    LOW
 #define SLEEP_GRACE_MS  5000UL
+#define USB_HOST_KEEPS_AWAKE 1     // Native USB host activity blocks sleep
+#define USB_ENUM_WAIT_MS     800UL
 
 // ---------- Настройки ----------
 #define SD_SPI_HZ       20000000UL
@@ -49,12 +51,13 @@ extern "C" {
 #define STA_POLL_MS        200UL    // опрос числа клиентов точки доступа
 #define RING_BYTES         32768u   // байтовое кольцо на шину, степень двойки
 #define RING_MASK          (RING_BYTES - 1)
-#define FW_VERSION         "0.3.0"
+#define FW_VERSION         "0.3.2"
 #define BOOT_HOLD_MS       100
 
 #define AP_SSID       "C5-SNIFFER"
 #define AP_PASS       "canlogger"
 #define AP_TIMEOUT_MS (5UL * 60UL * 1000UL)
+#define WEB_HOLD_MS   (5UL * 60UL * 1000UL)
 
 #define ERRLOG_PATH "/errors.log"
 #define ERRLOG_OLD_PATH "/errors.old.log"
@@ -105,6 +108,8 @@ static uint32_t lastSyncMs = 0;
 static bool    apActive = false;
 static bool    hadClient = false;
 static uint32_t apStartMs = 0;
+static uint32_t lastWebActivityMs = 0;
+static bool     webActivitySeen = false;
 static uint32_t lastFlushMs = 0;
 static uint32_t lastAnchorMs = 0;
 static uint32_t lastCanActivityMs = 0;
@@ -1270,8 +1275,36 @@ static bool usbHostConnected() {
   return HWCDC::isPlugged();
 }
 
+static bool webPortalActive() {
+  return apActive && webActivitySeen &&
+         (millis() - lastWebActivityMs) < WEB_HOLD_MS &&
+         WiFi.softAPgetStationNum() > 0;
+}
+
 static bool sleepBlocked() {
-  return digitalRead(PIN_ACC) == ACC_ON_LEVEL || apActive || sdTest.running || usbHostConnected();
+  return digitalRead(PIN_ACC) == ACC_ON_LEVEL || sdTest.running ||
+         (USB_HOST_KEEPS_AWAKE && usbHostConnected()) || webPortalActive();
+}
+
+static bool armAccWakeup() {
+  // The external pull-up keeps GPIO0 defined during deep sleep.
+  esp_err_t err = esp_sleep_enable_ext1_wakeup_io(
+      1ULL << PIN_ACC, ESP_EXT1_WAKEUP_ANY_LOW);
+  if (err == ESP_OK) return true;
+  errLog("ACC wake configuration failed: %s", esp_err_to_name(err));
+  return false;
+}
+
+static void sleepAtStartupIfAccOff() {
+  if (digitalRead(PIN_ACC) == ACC_ON_LEVEL) return;
+#if USB_HOST_KEEPS_AWAKE
+  uint32_t started = millis();
+  while (millis() - started < USB_ENUM_WAIT_MS) {
+    if (sleepBlocked()) return;
+    delay(20);
+  }
+#endif
+  if (armAccWakeup() && !sleepBlocked()) esp_deep_sleep_start();
 }
 
 static void resumeAfterSleepCancelled() {
@@ -1284,19 +1317,11 @@ static void resumeAfterSleepCancelled() {
 }
 
 static void goToSleepUntilAccOn() {
-  if (sleepBlocked()) return;
-  // C5 uses EXT1, not the S3 example's EXT0 API. The external pull-up
-  // keeps GPIO0 defined while the digital domain is powered down.
-  esp_err_t e = esp_sleep_enable_ext1_wakeup_io(
-      1ULL << PIN_ACC, ESP_EXT1_WAKEUP_ANY_LOW);
-  if (e != ESP_OK) {
-    errLog("ACC wake configuration failed: %s", esp_err_to_name(e));
-    return;  // never sleep without a working ACC wake source
-  }
+  if (sleepBlocked() || !armAccWakeup()) return;
   int stopped = 0;
   for (int i = 0; i < 2; i++) {
     if (safeMode || !busCtx[i].node) continue;
-    e = twai_node_disable(busCtx[i].node);
+    esp_err_t e = twai_node_disable(busCtx[i].node);
     if (e != ESP_OK) {
       errLog("CAN%d: stop before sleep failed: %s", i, esp_err_to_name(e));
       for (int j = 0; j < i; j++)
@@ -1308,10 +1333,15 @@ static void goToSleepUntilAccOn() {
   // Producers are stopped: the logger task drains the queue, finishes the
   // compressor and closes the file (reason 3, compatible with unpacker).
   loggerPause(PAUSE_SLEEP);
-  // SD finalisation can take time: check again before committing to sleep.
+  if (!pauseAck) {
+    resumeAfterSleepCancelled();
+    Serial.println("Sleep deferred: logger did not finish closing the SD log");
+    return;
+  }
   if (sleepBlocked()) { resumeAfterSleepCancelled(); return; }
   server.stop();
   WiFi.mode(WIFI_OFF);
+  apActive = false;
   if (sdReady) { SD.end(); sdReady = false; }
   Serial.println("ACC OFF: deep sleep; wake on GPIO0 LOW (ACC ON)");
   delay(20);
@@ -1336,6 +1366,7 @@ void setup() {
   pinMode(PIN_BOOT, INPUT_PULLUP);
   pinMode(PIN_ACC, INPUT_PULLUP);
   errMutex = xSemaphoreCreateMutex();
+  sleepAtStartupIfAccOff();
 
   loadUiLanguage();
   loadConfig();
@@ -1393,20 +1424,27 @@ apStartMs = millis();
 apActive = apOk;
 
 
-  server.on("/", handleRoot);
-  server.on("/set-lang", HTTP_POST, handleSetLang);
-  server.on("/logs", handleLogsPage);
-  server.on("/config", handleConfigPage);
-  server.on("/clock", handleClockPage);
-  server.on("/clock/set", HTTP_POST, handleClockSet);
-  server.on("/sd-test", handleSdTestPage);
-  server.on("/sd-test/start", HTTP_POST, handleSdTestStart);
-  server.on("/api/config", HTTP_POST, handleConfigSave);
-  server.on("/api/delete-day", HTTP_POST, handleDeleteDay);
-  server.on("/download", handleDownload);
-  server.on("/download_tar", handleDownloadTar);
-  server.on("/errors", handleErrorsPage);
-  server.on("/api/delete-errors", HTTP_POST, handleDeleteErrors);
+  auto portalRoute = [](const char* path, HTTPMethod method, void (*handler)()) {
+    server.on(path, method, [handler]() {
+      handler();
+      lastWebActivityMs = millis();
+      webActivitySeen = true;
+    });
+  };
+  portalRoute("/", HTTP_ANY, handleRoot);
+  portalRoute("/set-lang", HTTP_POST, handleSetLang);
+  portalRoute("/logs", HTTP_ANY, handleLogsPage);
+  portalRoute("/config", HTTP_ANY, handleConfigPage);
+  portalRoute("/clock", HTTP_ANY, handleClockPage);
+  portalRoute("/clock/set", HTTP_POST, handleClockSet);
+  portalRoute("/sd-test", HTTP_ANY, handleSdTestPage);
+  portalRoute("/sd-test/start", HTTP_POST, handleSdTestStart);
+  portalRoute("/api/config", HTTP_POST, handleConfigSave);
+  portalRoute("/api/delete-day", HTTP_POST, handleDeleteDay);
+  portalRoute("/download", HTTP_ANY, handleDownload);
+  portalRoute("/download_tar", HTTP_ANY, handleDownloadTar);
+  portalRoute("/errors", HTTP_ANY, handleErrorsPage);
+  portalRoute("/api/delete-errors", HTTP_POST, handleDeleteErrors);
   server.begin();
 }
 

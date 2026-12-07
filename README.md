@@ -20,8 +20,7 @@ The device is a **passive sniffer-logger**: both CAN controllers run in listen-o
 - Wi-Fi access point: 5 GHz, channel 36, with fallback to 2.4 GHz, channel 6 if AP startup fails.
 - Russian / English web interface; language and bus settings are saved in NVS.
 - Downloads of individual logs or a whole date folder as TAR.
-- Received / dropped frame counters, bus error counters and an error log.
-- The log file is synced to the card every 2 seconds; after a card write failure the firmware remounts the SD card and continues.
+- Received / dropped frame counters and an error log.
 - BOOT button mode for safe SD-card removal.
 
 **CAN FD:** mode and bitrates are configured independently for CAN0 and CAN1 in the portal and saved in NVS. Each channel offers **Classic CAN** or **CAN FD**; nominal rates are **100, 125, 250, 500, 800 or 1000 kbit/s**. FD data rates include the same values plus **2, 4, 5 or 8 Mbit/s**, and must be at least the nominal rate. Defaults remain Classic CAN at 500 kbit/s. FD mode also receives Classic frames; FD frames with BRS use the selected data rate, while frames without BRS use the nominal rate throughout. Logs and the unpacker preserve FD/BRS flags and payloads up to 64 bytes. Transceivers and wiring must support the selected rate; 8 Mbit/s is a selectable setting, not a verified rate on your hardware.
@@ -56,11 +55,11 @@ The device is a **passive sniffer-logger**: both CAN controllers run in listen-o
 Fit a reverse diode across the PC817 LED: cathode to pin 1, anode to pin 2. GPIO0 receives a 3.3 V logic signal only. The external pull-up must remain powered during sleep.
 
 - ACC on: GPIO0 = LOW; sleep is blocked.
-- ACC off: GPIO0 = HIGH. Sleep is allowed only after the portal is off and no USB host has been detected for **5 seconds**.
-- **An enabled portal access point blocks sleep even without clients**. The existing AP policy remains: off after 5 minutes without a client, or after the client disconnects.
-- Native USB Serial/JTAG host activity blocks sleep even with Serial Monitor closed. A charger or power-only cable cannot be distinguished from other power sources in software; detecting any USB power requires a separate VBUS sense input.
+- Power-up with ACC off (GPIO0 = HIGH): the board waits up to 800 ms for USB host detection. If no host is detected, it sleeps before starting CAN, SD or Wi-Fi.
+- When ACC switches off while running, the board waits **5 seconds** with no active USB host, active portal, or SD test. Portal use delays sleep while a client is connected and a portal request was handled in the previous **5 minutes**. An open access point and idle clients do not reset the sleep timer.
+- Active native USB Serial/JTAG host traffic blocks sleep even with Serial Monitor closed. Chargers and power-only cables do not hold the board awake. Set `USB_HOST_KEEPS_AWAKE 0` to disable USB host detection for sleep.
 - Before sleep, both CAN controllers stop, the open log's queued frames are drained, compression finishes, the file closes and SD is unmounted. Sleep also works with missing SD or silent CAN buses.
-- GPIO0 LOW (ACC on) wakes the device, restarting `setup()` and the portal. Press RESET when connecting USB to an already sleeping device; USB is not configured as a wake source.
+- GPIO0 LOW (ACC on) wakes the device, restarting `setup()` and the portal. To use USB with an already sleeping board, connect an active USB port and press RESET.
 
 Sleep powers down the ESP32 and radio, but does not disconnect the SD/DC–DC or transceiver supplies. S and VIO remain wired to 3V3 as in the main diagram. Keep the device powered after ACC goes off so that it can finish the log.
 
@@ -110,8 +109,8 @@ The image below shows the WeAct Studio CANFD V1 module modification for use with
 ## Build and flash
 
 1. Install Arduino IDE and an Arduino-ESP32 core with **ESP32-C5**, the new TWAI node API (`esp_twai.h`, `esp_twai_onchip.h`) and the Wi-Fi band API used by the sketch.
-2. Place `dual_can_fd_sniffer.ino` and `src/` together in a sketch folder named **`dual_can_fd_sniffer`**. The GitHub repository name differs from the required Arduino sketch-folder name.
-3. Ensure all four heatshrink files are together in `src/heatshrink/`: `heatshrink_common.h`, `heatshrink_config.h`, `heatshrink_encoder.h`, and `heatshrink_encoder.c`.
+2. Extract the archive into a folder named **`dual_can_fd_sniffer`**. Open `dual_can_fd_sniffer.ino` in Arduino IDE from that folder and keep `src/` alongside it.
+3. Ensure all four heatshrink files are together in `src/heatshrink/`: `heatshrink_common.h`, `heatshrink_config.h`, `heatshrink_encoder.h`, and `heatshrink_encoder.c`. If `heatshrink_common.h` is in a directory named `heatshrink ` with a trailing space, move it into `src/heatshrink/` before building.
 4. Select the ESP32-C5 board profile matching your Mini board and its actual flash size. Enable USB CDC on boot if needed for Serial over native USB.
 5. Review GPIO definitions and `AP_SSID` / `AP_PASS`, then compile and upload over USB. Serial speed: **115200 baud**.
 
